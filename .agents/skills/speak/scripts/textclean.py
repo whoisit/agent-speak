@@ -9,11 +9,19 @@ def clean(text):
     text = re.sub(r"https?://\S+", " ", text)                         # bare URLs
 
     def basename(m):
-        return re.split(r"[\\/]", m.group(0).rstrip("\\/"))[-1]
-    path_re = r"[A-Za-z]:\\[^\s`]+|(?<![\w/])[~.]?/?[\w.-]+(?:/[\w.-]+)+/?"
+        s = m.group(0)
+        tail = re.search(r"[.,;:!?)\]'\"]*$", s).group(0)             # keep trailing punctuation
+        core = s[:len(s) - len(tail)]
+        if re.fullmatch(r"[\d/]+", core):                             # fractions and dates like 1/2
+            return s
+        parts = [p for p in re.split(r"[\\/]", core) if p]
+        return (parts[-1] if parts else "") + tail
+    # Drive paths (either slash), UNC paths, and relative paths with / or \
+    path_re = r"[A-Za-z]:[\\/][^\s`]+|\\\\[^\s`]+|(?<![\w\\/])[~.]?[\\/]?[\w.-]+(?:[\\/][\w.-]+)+[\\/]?"
     # Inline code: paths become their file name, long snippets are dropped
     text = re.sub(r"`([^`]*)`", lambda m: "" if len(m.group(1)) > 40 and not re.fullmatch(path_re, m.group(1)) else m.group(1), text)
     text = re.sub(path_re, basename, text)
+    text = text.replace("\\", " ")                                    # leftover backslashes are never spoken
     text = re.sub(r"(?m)^\s*#+\s*", "", text)                          # headers
     text = re.sub(r"(?m)^\s*([-*_=])(\s*\1){2,}\s*$", "", text)        # horizontal rules
     text = re.sub(r"[\U0001F000-\U0001FAFF☀-➿️‍]", "", text)  # emoji and symbols
