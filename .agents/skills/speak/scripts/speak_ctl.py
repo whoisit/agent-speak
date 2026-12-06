@@ -1,22 +1,34 @@
 """Backend for the Claude Code and Antigravity /speak slash command.
 
 Usage: speak_ctl.py [on|off|default [--session|--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|
-       engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>|line <on|off|width <px>|opacity <1-100>|color <#rrggbb>>>|highlight <on|off>|idle <minutes>|model <small|full>|test]
+       engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>|line <on|off|width <px>|opacity <1-100>|color <#rrggbb>>>|highlight <on|off>|handoff <seconds>|idle <minutes>|model <small|full>|test]
 Plain on/off/default and no arguments (toggle) act on this session only; --all sets what every session inherits.
 """
 import os
 import re
+import copy
 import difflib
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from speak import load_state, save_state, stop_standalone, override_key, voices_for, PIPER_MODELS_DIR
+import speak
+from speak import load_state, save_changes, stop_standalone, override_key, voices_for, PIPER_MODELS_DIR
 import speak_server
 
 SCOPES = ("--session", "--project", "--agent", "--all")
 AGENTS = {"antigravity": "antigravity", "agy": "antigravity", "claude": "claude"}
 MAX_SESSION_OVERRIDES = 50  # session overrides outlive their sessions; keep only the newest
+
+
+def clear_voice_overrides(state):
+    """Drop every session / project / agent voice, keeping their on/off settings."""
+    overrides = state.get("voice_overrides", {})
+    for name in list(overrides):
+        for key in ("kokoro_voice", "voice", "edge_voice"):
+            overrides[name].pop(key, None)
+        if not overrides[name]:
+            del overrides[name]
 
 
 def clear_enabled_overrides(state):
@@ -117,24 +129,26 @@ def list_voices(state):
                  "WaveNet (fallback family): Wavenet-A to Wavenet-J, e.g. /speak voice Wavenet-D"]
     elif engine == "edge":
         current = state["edge_voice"]
-        short = lambda n: n.split("-")[2].removesuffix("Neural")
+        short = lambda n: n.split("-")[-1].removesuffix("Neural")
         lines = [f"Edge {region}: " + ", ".join(mark(short(n), short(current)) for n in EDGE_VOICES if f"-{region}-" in n)
                  for region in ("US", "GB")]
     else:
-        models = sorted(f.removesuffix(".onnx") for f in os.listdir(PIPER_MODELS_DIR) if f.endswith(".onnx"))
+        files = os.listdir(PIPER_MODELS_DIR) if os.path.isdir(PIPER_MODELS_DIR) else []
+        models = sorted(f.removesuffix(".onnx") for f in files if f.endswith(".onnx")) or ["none downloaded"]
         lines = ["Piper models: " + ", ".join(models) + " (uses en_US-joe-medium)"]
     return f"Voices for engine {engine} (current marked with *):\n" + "\n".join(lines)
 
 
 def resolve_voice(arg, engine):
     """Map a user-typed voice to (state key, full voice name), tolerating short names and typos."""
-    if re.fullmatch(r"[a-z]{2}_\w+", arg):  # full Kokoro name
+    # Full names are taken as typed only in their exact shape; anything else goes to the fuzzy match
+    if arg in KOKORO_VOICES:  # full Kokoro name
         return "kokoro_voice", arg
-    if arg.endswith("Neural"):  # full Edge name
+    if re.fullmatch(r"[a-z]{2}-[A-Z]{2}-\w+Neural", arg):  # full Edge name
         return "edge_voice", arg
-    if arg.count("-") >= 3:  # full Google name
+    if re.fullmatch(r"[a-z]{2}-[A-Z]{2}(-[A-Za-z0-9]+){2,}", arg):  # full Google name
         return "voice", arg
-    if arg.count("-") == 1:  # Google family short name, e.g. Wavenet-D
+    if re.fullmatch(r"[A-Za-z]+\d?-[A-Z]", arg):  # Google family short name, e.g. Wavenet-D, Neural2-A
         return "voice", f"en-US-{arg}"
     if engine == "edge":
         edge = {n.split("-")[2].removesuffix("Neural").lower(): n for n in EDGE_VOICES}
@@ -162,11 +176,15 @@ def status(state):
     global_enabled = state["enabled"]
     state = voices_for(state, scope_target("session")[1], os.getcwd(), this_agent())
     usage = state["usage"]
-    voice = {"edge": state["edge_voice"], "kokoro": state["kokoro_voice"]}.get(
+    voice = {"edge": state["edge_voice"], "kokoro": state["kokoro_voice"],
+             "piper": os.path.basename(speak.VOICE_MODEL).removesuffix(".onnx")}.get(
         state["engine"], f"{state['voice']} (then {state['fallback_voice']})")
     google = ", ".join(f"{family} {usage.get(family, 0):,} / {budget:,}"
                        for family, budget in state["budgets"].items())
     idle = state.get("idle_minutes", 20)
+    handoff = (f"replies wait while you type or talk, and {state['handoff']:g} s after another reply; panel pops open"
+               if state["handoff"]
+               else "replies start at once")
     enabled_str = f"{'ON' if state['enabled'] else 'OFF'}"
     if state["enabled"] != global_enabled:
         enabled_str += f" (default {'ON' if global_enabled else 'OFF'})"
@@ -179,6 +197,7 @@ def status(state):
         + (f"{state['glow_line_width']} px, {state['glow_line_opacity']}%, core {state['glow_line_color']}"
            if state["glow_line"] else "off") + ") | "
         f"highlight {'on' if state['highlight'] else 'off'} | "
+        f"{handoff} | "
         f"{f'unloads after {idle} min idle' if idle else 'stays loaded'} | "
         f"Google free chars used {usage.get('month') or 'this month'}: {google}"
     )
@@ -189,7 +208,9 @@ def main(args):
     if unattended(this_agent()):  # a headless run's model must not change the user's settings
         print("Speech is off in headless runs; settings unchanged.")
         return
+    args = " ".join(args).split()  # the /speak command file may pass all arguments as one
     state = load_state()
+    loaded = copy.deepcopy(state)  # only what the command changes is saved (save_changes)
     scope = next((a[2:].lower() for a in args if a.lower() in SCOPES), None)
     args = [a for a in args if a.lower() not in SCOPES]
     explicit_agent = None
@@ -201,16 +222,29 @@ def main(args):
     arg = " ".join(args[1:]).strip()
     note = ""
 
+    if scope and cmd not in ("toggle", "on", "off", "default", "voice"):
+        print(f"/speak {cmd} applies to every session; --{scope} only goes with on, off, default and voice.")
+        return
+    if cmd in ("toggle", "on", "off", "default") and arg:  # e.g. "/speak off all", or a mistyped --agent name
+        print(f"Unexpected '{arg}'. Scopes are --session, --project, --agent [claude|antigravity] and --all.")
+        return
+
     if cmd in ("toggle", "on", "off", "default"):
         # Plain on/off/toggle acts on this session; --all is the global switch every session inherits
+        implicit = scope is None and not scope_target("session")[1]
+        if implicit and cmd == "default":
+            print("This session's ID isn't available here; use --project, --agent or --all instead.")
+            return
         if scope is None:
-            scope = "session" if scope_target("session")[1] else "all"
-            if scope == "all":
-                note = "No session ID here, so this applies to every session."
+            scope = "all" if implicit else "session"
+            if implicit:
+                note = ("No session ID here, so this sets the default every session follows "
+                        "(one with its own setting keeps it; --all resets those too).")
         if scope == "all":
             if cmd != "default":
                 state["enabled"] = not state["enabled"] if cmd == "toggle" else cmd == "on"
-            clear_enabled_overrides(state)
+            if not implicit:  # only an explicit --all wipes the sessions' own on/off settings
+                clear_enabled_overrides(state)
             if not note:
                 note = (f"Every session now follows the default (speech {'ON' if state['enabled'] else 'OFF'})."
                         if cmd == "default" else f"Speech turned {'ON' if state['enabled'] else 'OFF'} everywhere.")
@@ -243,6 +277,13 @@ def main(args):
                 print(f"Unknown voice '{arg}'. Try /speak voices.")
                 return
             note = set_override(state, scope, value, *match)
+    elif cmd == "voice" and arg.lower() == "default":
+        # every session's shared voice, for the engine in use, back to the one Speak ships with
+        for key in {"kokoro": ["kokoro_voice"], "google": ["voice", "fallback_voice"],
+                    "edge": ["edge_voice"]}.get(state["engine"], ["kokoro_voice"]):
+            state[key] = speak.DEFAULT_STATE[key]
+        if scope == "all":  # as with on/off --all: the sessions' own voices go too
+            clear_voice_overrides(state)
     elif cmd == "voice" and arg:
         match = resolve_voice(arg, state["engine"])
         if not match:
@@ -251,6 +292,9 @@ def main(args):
             return
         key, value = match
         state[key] = value
+        if scope == "all":
+            clear_voice_overrides(state)
+            note = "Every session now uses this voice."
     elif cmd == "engine" and arg in ("google", "kokoro", "edge", "piper"):
         state["engine"] = arg
     elif cmd == "speed" and re.fullmatch(r"\d+(\.\d+)?%?", arg):
@@ -281,27 +325,40 @@ def main(args):
     elif cmd == "model" and arg in ("small", "full"):
         if state["kokoro_model"] != arg:
             state["kokoro_model"] = arg
+            # saved before the restart, so a server another session starts meanwhile loads it too
+            save_changes(loaded, state)
+            loaded = copy.deepcopy(state)
             if speak_server.request({"cmd": "shutdown"}):  # restarted with the new model below
                 for _ in range(50):
                     if not speak_server.request({"cmd": "ping"}, timeout=0.2):
                         break
                     time.sleep(0.1)
-    elif cmd == "idle" and arg.isdigit():
+    elif cmd == "handoff" and re.fullmatch(r"\d+(\.\d+)?s?", arg):
+        state["handoff"] = round(min(float(arg.rstrip("s")), 10.0), 1)  # 0: next reply starts at once, no panel
+    elif cmd == "idle" and re.fullmatch(r"[0-9]+", arg):
         state["idle_minutes"] = int(arg)  # 0 keeps the server (and its RAM) loaded until /speak off
     elif cmd == "voices":
         print(list_voices(state))
         return
     elif cmd == "test":
         # In the voice this session would get, and queued like one of its replies
+        import windows
         source = {"session": scope_target("session")[1], "project": os.getcwd(), "agent": this_agent(),
-                  "label": os.path.basename(os.path.normpath(os.getcwd()))}
+                  "label": os.path.basename(os.path.normpath(os.getcwd())) or os.getcwd(),
+                  "window": windows.session_window(),  # glows the session's own window, as a reply does
+                  "immediate": True}  # asked for just now: not held for the typing of the command
         if not speak_server.request({"cmd": "speak", "text": "This is how I sound.", **source}):
             speak_server.start_detached("This is how I sound.", source)
-    elif cmd != "status":
-        print("Usage: /speak [on|off|default [--session|--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>|line <on|off|width <px>|opacity <1-100>|color <#rrggbb>>>|highlight <on|off>|idle <minutes>|model <small|full>|test]")
+        print(status(state))  # no settings change, and no server start or stop to race the sample
+        return
+    elif cmd == "status":
+        print(status(state))
+        return
+    else:
+        print("Usage: /speak [on|off|default [--session|--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>|line <on|off|width <px>|opacity <1-100>|color <#rrggbb>>>|highlight <on|off>|handoff <seconds>|idle <minutes>|model <small|full>|test]")
         return
 
-    save_state(state)
+    state = save_changes(loaded, state)  # over whatever other sessions or the server saved meanwhile
     # The background server (models preloaded) runs while global or any scoped speech is on
     any_enabled = state["enabled"] or any(v.get("enabled") for v in state.get("voice_overrides", {}).values())
     if any_enabled and not speak_server.request({"cmd": "ping"}):
@@ -313,4 +370,5 @@ def main(args):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # a pipe would be cp1252: a folder name could fail
     main(sys.argv[1:])

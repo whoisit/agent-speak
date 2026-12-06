@@ -13,13 +13,22 @@ import contextlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-SPEAK = re.compile(r"\s*/speak(?:\s+(.*))?\s*$", re.S | re.I)
+SPEAK = re.compile(r"\s*/speak(?:[ \t]+(.*))?\s*", re.I)  # one line: a longer prompt passes through
 
 
 def main():
     try:
+        run()
+    except (Exception, SystemExit):  # never break the prompt; the /speak command file still works
+        pass
+
+
+def run():
+    try:
         data = json.load(sys.stdin.buffer)  # raw bytes: Windows would decode stdin as cp1252
     except Exception:
+        return
+    if not isinstance(data, dict):
         return
     match = SPEAK.fullmatch(data.get("prompt") or "")
     if not match:
@@ -36,7 +45,7 @@ def main():
     try:
         with contextlib.redirect_stdout(out):
             speak_ctl.main((match.group(1) or "").split())
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         out.write(f"/speak failed: {e}")
     print(json.dumps({"decision": "block", "reason": out.getvalue().strip() or "Done."}))
 

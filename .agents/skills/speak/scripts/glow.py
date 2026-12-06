@@ -77,15 +77,21 @@ class Glow:
     def _apply_settings(self, state):
         """Glow and line settings; any change to what the ring looks like re-renders it."""
         default = speak.DEFAULT_STATE
-        percent = lambda key: min(max(state.get(key, default[key]), 1), 100) / 100
+
+        def number(key, low, high, fallback=None):
+            """A setting kept in the range /speak allows, whatever a hand edit put in the file."""
+            try:
+                return min(max(float(state.get(key, default.get(key, fallback))), low), high)
+            except (TypeError, ValueError):
+                return fallback if fallback is not None else default[key]
+        percent = lambda key: number(key, 1, 100) / 100
         self.enabled = state.get("glow", True)
         self.inner = state.get("glow_side") == "inside"
-        size = state.get("glow_size", default["glow_size"])
-        corner = state.get("glow_corner", "auto")
-        corner = AUTO_CORNER if corner == "auto" else corner
+        size = number("glow_size", 1, 100)
+        corner = AUTO_CORNER if state.get("glow_corner", "auto") == "auto" else number("glow_corner", 0, 50, AUTO_CORNER)
         self.outside, self.corner = max(1, round(size * self.scale)), round(corner * self.scale)
         self.line = state.get("glow_line", default["glow_line"])
-        self.line_width = max(1, round(state.get("glow_line_width", default["glow_line_width"]) * self.scale))
+        self.line_width = max(1, round(number("glow_line_width", 1, 30) * self.scale))
         self.line_color = hex_color(state.get("glow_line_color"), hex_color(default["glow_line_color"], COLOR))
         # The overlay as a whole is as opaque as its brightest layer; each layer is painted at its
         # share of that, so either can be brighter than the other.
@@ -105,8 +111,11 @@ class Glow:
     def _tick(self):
         try:
             self._update()
+            self.last_error = None
         except Exception as e:  # never let a bad frame stop the animation loop
-            print(f"Glow error: {e}", flush=True)
+            if str(e) != getattr(self, "last_error", None):  # once, not 25 times a second
+                print(f"Glow error: {e}", flush=True)
+                self.last_error = str(e)
         self.overlay.win.after(1000 // FPS, self._tick)
 
     def _update(self):
@@ -116,8 +125,8 @@ class Glow:
             return
         now = time.monotonic()
         if now - self.checked > SETTINGS_EVERY:
+            self.checked = now  # first, so bad settings are retried once a second, not every frame
             self._apply_settings(speak.load_state())
-            self.checked = now
         state = self.player.status()[0]
         target = reply.window if self.enabled and reply and state in ("speaking", "paused") else None
         rect = windows.frame_rect(target) if target else None

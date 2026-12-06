@@ -13,8 +13,8 @@ import contextlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-SPEAK = re.compile(r"\s*/speak(?:\s+(.*))?\s*$", re.S | re.I)
-COMMANDS = {"on", "off", "default", "toggle", "status", "voices", "voice", "engine", "speed", "glow", "highlight", "idle", "model", "test", "--session", "--project", "--agent", "--all"}
+SPEAK = re.compile(r"\s*/speak(?:[ \t]+(.*))?\s*", re.I)  # one line: a longer prompt passes through
+COMMANDS = {"on", "off", "default", "toggle", "status", "voices", "voice", "engine", "speed", "glow", "highlight", "handoff", "idle", "model", "test", "--session", "--project", "--agent", "--all"}
 
 
 def is_fresh_user_input(path):
@@ -36,15 +36,33 @@ def is_fresh_user_input(path):
 
 
 def main():
+    """Always answers agy with one JSON object: "{}" lets the prompt through."""
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr  # nothing else may reach agy's stdout
+    answer = None
+    try:
+        answer = run()
+    except (Exception, SystemExit) as e:
+        try:  # ascii(): a message with a non-cp1252 path can't break the log line
+            print(f"agy_prompt_hook error: {ascii(e)}", file=sys.stderr)
+        except Exception:
+            pass
+    finally:
+        real_stdout.write((answer or "{}") + "\n")
+        real_stdout.flush()
+
+
+def run():
+    """The JSON answer for a /speak prompt, or None to let the prompt through."""
     try:
         data = json.load(sys.stdin.buffer)  # raw bytes: Windows would decode stdin as cp1252
     except Exception:
-        print("{}")
-        return
+        return None
+    if not isinstance(data, dict):
+        return None
     user_input = data.get("lastUserInput") or ""
     if not is_fresh_user_input(data.get("transcriptPath")):
-        print("{}")
-        return
+        return None
     # speak_ctl reads the session and project from its environment. agy started from a Claude Code
     # terminal inherits CLAUDECODE, which would make speak_ctl act for Claude instead.
     os.environ.pop("CLAUDECODE", None)
@@ -62,20 +80,22 @@ def main():
     match = SPEAK.fullmatch(user_input)
     args = (match.group(1) or "").split() if match else None
     if args is None or (args and args[0].lower() not in COMMANDS):
-        print("{}")
-        return
+        return None
     import speak_ctl
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
             speak_ctl.main(args)
+    except SystemExit as e:
+        if e.code not in (None, 0):  # sys.exit(0) is a normal end
+            out.write(f"/speak failed: {e.code}")
     except Exception as e:
         out.write(f"/speak failed: {e}")
     reply = out.getvalue().strip() or "Done."
-    print(json.dumps({
+    return json.dumps({
         "injectSteps": [{"errorMessage": {"userMessage": reply}}],
         "terminationBehavior": "terminate",
-    }))
+    })
 
 
 if __name__ == "__main__":

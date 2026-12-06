@@ -47,6 +47,7 @@ Speak virtual environment:
 - `glow line opacity <1-100>`: opacity of the line alone, in percent (default 100)
 - `glow line color <#rrggbb>`: color of the line's hot core; it turns to the glow's blue as it fades (default `#e0f0ff`)
 - `highlight on` / `highlight off`: highlight the sentence being read inside the speaking session's terminal (Windows Terminal and the classic console)
+- `handoff <seconds>`: when a reply ends and another is queued, wait this long before the next one (default 1.5, up to 10). Any reply, the first one too, also waits while the user types (until 3 s after the last key) or an app is using the microphone; the clipboard reading and `/speak test` don't. The control panel pops open by the tray meanwhile, without taking focus: Pause holds the reply, Play starts a reply held by typing or talking. `0` turns both off: replies start at once
 - `idle <minutes>`: unload the voice model after this long without speech (`0` = never)
 - `model small` / `model full`: Kokoro model size (small: ~190 MB RAM; full: ~400 MB RAM)
 - `test`: play a short sample

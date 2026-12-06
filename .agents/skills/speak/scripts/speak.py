@@ -5,6 +5,8 @@ import json
 import base64
 import ctypes
 import asyncio
+import contextlib
+import copy
 import subprocess
 import tempfile
 import argparse
@@ -52,10 +54,12 @@ DEFAULT_STATE = {
     "glow_line_opacity": 100,  # percent, for the line alone
     "glow_line_color": "#e0f0ff",  # the line's hot core; it turns to the glow's blue as it fades
     "highlight": True,  # highlight the sentence being read in the session's terminal
+    "handoff": 1.5,  # seconds between one reply ending and the next queued one, with the panel popped open
     # Monthly character limits per Google voice family, kept under each free tier
     # (Chirp 3 HD: 1M free, WaveNet: 4M free per the Cloud TTS pricing page)
     "budgets": {"Chirp3": 900000, "Wavenet": 3800000},
     "usage": {"month": ""},  # characters used per voice family this month
+    "voice_overrides": {},  # per session, project or agent: see override_key
 }
 DEFAULT_FAMILY_BUDGET = 900000  # for families without a known free tier
 
@@ -66,13 +70,31 @@ def voice_family(voice):
     return parts[2] if len(parts) > 3 else "unknown"
 
 
-def load_state():
-    state = dict(DEFAULT_STATE)
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            state.update(json.load(f))
-    except Exception:
-        pass
+def load_state(strict=False):
+    """The settings, over DEFAULT_STATE. A file being replaced or written right now is read again
+    for up to half a second; after that the defaults stand in, or with strict=True it raises, so
+    a writer never saves defaults over settings it couldn't read."""
+    state = copy.deepcopy(DEFAULT_STATE)
+    for attempt in range(20):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if not isinstance(saved, dict):
+                raise ValueError("settings file is not a JSON object")
+            state.update(saved)
+            break
+        except FileNotFoundError:
+            break
+        except (OSError, ValueError):
+            if attempt == 19:
+                if strict:
+                    raise
+                print(f"Can't read {STATE_FILE}; using the default settings for now.", file=sys.stderr)
+                break
+            time.sleep(0.025)
+    for key, default in DEFAULT_STATE.items():  # a hand-edited "usage": null mustn't break every caller
+        if isinstance(default, dict) and not isinstance(state.get(key), dict):
+            state[key] = copy.deepcopy(default)
     if state["engine"] == "auto":  # pre-Edge name for "google first"
         state["engine"] = "google"
     if "chars" in state["usage"]:  # older single counter was all Chirp 3 HD
@@ -82,10 +104,89 @@ def load_state():
     return state
 
 
-def save_state(state):
-    os.makedirs(SKILL_DIR, exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+@contextlib.contextmanager
+def _state_lock(path=None):
+    """Held around every read-modify-write of the settings (or another file of ours), across
+    processes: a named mutex."""
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    name = re.sub(r"\W", "_", (path or STATE_FILE).lower())[-120:]
+    handle = k32.CreateMutexW(None, False, "Local\\speak-state-" + name)
+    owned = handle and k32.WaitForSingleObject(ctypes.c_void_p(handle), 5000) in (0, 0x80)  # signaled or abandoned
+    try:
+        yield
+    finally:
+        if owned:
+            k32.ReleaseMutex(ctypes.c_void_p(handle))
+        if handle:
+            k32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _write_state(state, path=None):
+    """Write to a temp file and swap it in, so a reader never sees a half-written file, and a
+    power cut right after leaves the old file or the new one, never an empty one."""
+    path = path or STATE_FILE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(40):  # Windows refuses the swap while another process has the file open
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 39:
+                os.remove(tmp)
+                raise
+            time.sleep(0.025)
+
+
+def update_state(change):
+    """Apply change(state) to the settings as they are on disk now, and save them; returns them.
+    Only what change() touches is changed, so concurrent writers don't undo each other."""
+    with _state_lock():
+        state = load_state(strict=True)
+        change(state)
+        _write_state(state)
+    return state
+
+
+def save_changes(before, after):
+    """Save the settings that differ between two load_state() results (a command's edits),
+    over whatever else changed on disk meanwhile. Dicts (overrides, usage) merge key by key."""
+    def merge(state, old, new):
+        for key in set(old) | set(new):
+            was, now = old.get(key), new.get(key)
+            if was == now:
+                continue
+            if isinstance(now, dict) and isinstance(was, (dict, type(None))) and isinstance(state.get(key), dict):
+                merge(state[key], was or {}, now)  # at every depth: a session's voice and its on/off are separate edits
+            elif key in new:
+                state[key] = copy.deepcopy(now)
+            else:
+                state.pop(key, None)
+    return update_state(lambda state: merge(state, before, after))
+
+
+def save_state(state):
+    """Replace all the settings with `state` (prefer update_state / save_changes)."""
+    with _state_lock():
+        _write_state(state)
+
+
+def add_google_usage(family, chars):
+    """Count characters against a Google voice family's free monthly tier."""
+    month = date.today().strftime("%Y-%m")
+
+    def count(state):
+        usage = state["usage"]
+        if usage.get("month") != month:
+            usage.clear()
+            usage["month"] = month
+        usage[family] = usage.get(family, 0) + chars
+    update_state(count)
 
 
 def override_key(scope, value):
@@ -133,21 +234,23 @@ def remember_antigravity_session(session):
     agent, pid = windows.agent_process()
     if agent != "antigravity" or not session:
         return
-    try:
-        with open(AGY_SESSIONS_FILE, "r", encoding="utf-8") as f:
-            sessions = json.load(f)
-    except Exception:
-        sessions = {}
-    if sessions.get(str(pid)) == session:
-        return
-    alive = windows.running_pids()
-    sessions = {k: v for k, v in sessions.items() if k.isdigit() and int(k) in alive}
-    sessions[str(pid)] = session
-    try:
-        with open(AGY_SESSIONS_FILE, "w", encoding="utf-8") as f:
-            json.dump(sessions, f)
-    except Exception:
-        pass
+    with _state_lock(AGY_SESSIONS_FILE):  # two agy sessions' prompts may land together
+        try:
+            with open(AGY_SESSIONS_FILE, "r", encoding="utf-8") as f:
+                sessions = json.load(f)
+        except Exception:
+            sessions = {}
+        if not isinstance(sessions, dict):
+            sessions = {}
+        if sessions.get(str(pid)) == session:
+            return
+        alive = windows.running_pids()
+        sessions = {k: v for k, v in sessions.items() if k.isdigit() and int(k) in alive}
+        sessions[str(pid)] = session
+        try:
+            _write_state(sessions, AGY_SESSIONS_FILE)
+        except Exception:
+            pass
 
 
 def antigravity_session_here():
@@ -156,11 +259,15 @@ def antigravity_session_here():
     agent, pid = windows.agent_process()
     if agent != "antigravity":
         return None
-    try:
-        with open(AGY_SESSIONS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f).get(str(pid))
-    except Exception:
-        return None
+    for _ in range(10):  # a write may be swapping the file in this instant
+        try:
+            with open(AGY_SESSIONS_FILE, "r", encoding="utf-8") as f:
+                return json.load(f).get(str(pid))
+        except FileNotFoundError:
+            return None
+        except Exception:
+            time.sleep(0.02)
+    return None
 
 
 def agy_print_mode(args):
@@ -209,10 +316,12 @@ def google_key():
     if key:
         return key
     try:
-        with open(ENV_FILE, "r", encoding="utf-8") as f:
+        with open(ENV_FILE, "r", encoding="utf-8-sig") as f:  # -sig: a file saved with a BOM
             for line in f:
-                if line.startswith("GOOGLE_TTS_API_KEY="):
-                    return line.split("=", 1)[1].strip().strip('"')
+                if line.strip().startswith("GOOGLE_TTS_API_KEY="):
+                    # KEY=abc, KEY="abc", KEY='abc', each with or without a # comment after it
+                    value = line.split("=", 1)[1].split("#", 1)[0].strip().strip("\"'").strip()
+                    return value or None
     except Exception:
         pass
     return None
@@ -224,7 +333,7 @@ def stop_standalone():
         try:
             with open(PID_FILE, "r") as f:
                 old_pid = int(f.read().strip())
-            if old_pid != os.getpid():
+            if old_pid != os.getpid() and _standalone_alive(old_pid):  # never a reused PID
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(old_pid)],
                     stdout=subprocess.DEVNULL,
@@ -249,9 +358,13 @@ def _standalone_alive(pid):
             return False  # 259 = STILL_ACTIVE
         name, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
         k32.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, name, ctypes.byref(size))
-        return "python" in os.path.basename(name.value).lower()
+        if "python" not in os.path.basename(name.value).lower():
+            return False
     finally:
         k32.CloseHandle(ctypes.c_void_p(handle))
+    import windows
+    argv = windows.process_argv(pid) or []
+    return any(os.path.basename(a).lower() == "speak.py" for a in argv[1:])
 
 
 def wait_turn():
@@ -284,9 +397,9 @@ def synth_google(text, voice, out_path, speed=1.0):
         "audioConfig": {"audioEncoding": "LINEAR16", "speakingRate": speed},
     }
     req = urllib.request.Request(
-        f"{GOOGLE_TTS_URL}?key={key}",
+        GOOGLE_TTS_URL,  # the key goes in a header: an error quoting the URL can't leak it into the log
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "X-Goog-Api-Key": key},
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -337,10 +450,15 @@ def load_kokoro():
     return _kokoro
 
 
+KOKORO_LOCK = threading.Lock()  # a skipped reply's last chunk may still be synthesizing as the next starts
+
+
 def create_kokoro(text, voice, speed=1.0):
     """Synthesize with local Kokoro-82M in memory; returns (float32 mono array, 24000)."""
-    audio, sample_rate = load_kokoro().create(text, voice=voice, speed=speed,
-                                               lang="en-gb" if voice.startswith("b") else "en-us")
+    model = load_kokoro()
+    with KOKORO_LOCK:  # its espeak-ng phonemizer is not safe to call from two threads at once
+        audio, sample_rate = model.create(text, voice=voice, speed=speed,
+                                          lang="en-gb" if voice.startswith("b") else "en-us")
     if len(audio) == 0:
         raise RuntimeError("empty audio")
     return audio, sample_rate
@@ -407,11 +525,14 @@ def split_chunks(paras, size=CHUNK_CHARS):
     CHUNK_GROWTH times longer than the one before and still be ready in time, up to `size`.
 
     Short paragraphs and bullets share a chunk, one per line of its text. A chunk ends inside a
-    paragraph only if it began in it, so skipping a paragraph can always move to a chunk boundary.
+    paragraph only if it began in it, and a chunk that began inside one takes no further paragraph,
+    so skipping a paragraph can always move to a chunk boundary. A sentence longer than `size`
+    (no full stop for a long stretch) is cut after commas where possible, else between words.
     `pause` is the silence (seconds at speed 1) to play after the chunk, by what kind of break follows.
     """
-    sentences = [(p, s) for p, para in enumerate(paras)
-                 for s in re.split(r"(?<=[.!?])\s+", para) if re.search(r"\w", s)]
+    sentences = [(p, piece) for p, para in enumerate(paras)
+                 for s in re.split(r"(?<=[.!?])\s+", para) if re.search(r"\w", s)
+                 for piece in _pieces(s, size)]
     if not sentences:
         return []
     # A long first sentence is split at its first comma past 15 chars, so the opening chunk stays short
@@ -421,15 +542,17 @@ def split_chunks(paras, size=CHUNK_CHARS):
         sentences[:1] = [(p0, first.group(1)), (p0, first.group(2))]
 
     chunks, start, text, limit = [], None, "", 0  # limit 0: the first sentence goes alone
+    began_inside = False  # the chunk so far began partway through its paragraph
     for p, s in sentences:
         last = start + text.count("\n") if text else None  # paragraph the chunk so far ends in
         # A new paragraph joins the chunk only if all of it fits; within one, sentence by sentence
         added = len(paras[p]) if p != last else len(s)
-        if text and len(text) + 1 + added > limit:
+        if text and (len(text) + 1 + added > limit or p != last and began_inside):
             chunks.append((start, text))
             limit = min(size, max(MIN_GROWN, CHUNK_GROWTH * len(text)))
             text = ""
         if not text:
+            began_inside = bool(chunks) and chunks[-1][0] + chunks[-1][1].count("\n") == p
             start, text = p, s
         else:
             text += ("\n" if p != last else " ") + s
@@ -441,6 +564,29 @@ def split_chunks(paras, size=CHUNK_CHARS):
         kind = "paragraph" if ends_para else "clause" if text.endswith(",") else "sentence"
         result.append((p, text, PAUSES[kind]))
     return result
+
+
+def _pieces(sentence, size):
+    """The sentence in pieces of at most `size` characters, cut after commas or semicolons where
+    possible, else between words (or inside a word longer than `size`)."""
+    if len(sentence) <= size:
+        return [sentence]
+    pieces, piece = [], ""
+    for clause in re.split(r"(?<=[,;])\s+", sentence):
+        for word in ([clause] if len(clause) <= size else clause.split()):
+            while len(word) > size:
+                if piece:
+                    pieces.append(piece)
+                    piece = ""
+                pieces.append(word[:size])
+                word = word[size:]
+            if piece and len(piece) + 1 + len(word) > size:
+                pieces.append(piece)
+                piece = ""
+            piece = f"{piece} {word}" if piece else word
+    if piece:
+        pieces.append(piece)
+    return pieces
 
 
 def next_paragraph(chunks, i):
@@ -466,7 +612,7 @@ class Synthesizer:
         self.state = state
         self.voice_model = voice_model
         is_kokoro = bool(voice and re.fullmatch(r"[a-z]{2}_\w+", voice))
-        is_edge = bool(voice and "Neural" in voice)
+        is_edge = bool(voice and voice.endswith("Neural"))  # not Google's Neural2 voices
         self.voices = {"google": voice if voice and not (is_kokoro or is_edge) else state["voice"],
                        "edge": voice if is_edge else state["edge_voice"],
                        "kokoro": voice if is_kokoro else state["kokoro_voice"]}
@@ -515,8 +661,12 @@ class Synthesizer:
                 path = base_path + (".mp3" if engine == "edge" else ".wav")
                 if engine == "google":
                     synth_google(text, voice, path, speed)
+                    # self.state may carry a session's overrides: only the counter goes to disk
                     self.state["usage"][family] = self.state["usage"].get(family, 0) + len(text)
-                    save_state(self.state)
+                    try:
+                        add_google_usage(family, len(text))
+                    except Exception as e:
+                        print(f"Couldn't save Google usage: {e}", file=sys.stderr)
                 elif engine == "edge":
                     synth_edge(text, self.voices["edge"], path, speed)
                 elif engine == "kokoro":

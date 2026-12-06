@@ -2,6 +2,8 @@
 
 Panel: play/pause, next paragraph, next reply (the next queued one),
 stop and clear, speed, window glow on/off, read clipboard, quit. The status line names the session speaking.
+It also pops open by itself, by the tray and without taking focus, when a queued reply is about to
+start (the player's handoff pause), so one click pauses it; it closes again a few seconds later.
 Reader: shows the clipboard text and highlights the chunk being spoken; closing it stops that reading.
 """
 import ctypes
@@ -24,6 +26,8 @@ CAPTION = ("Segoe UI", 8)
 PLAY, PAUSE, PARAGRAPH, NEXT, STOP = "", "", "", "", ""
 PASTE, POWER, MINUS, PLUS, GLOW = "", "", "", "", ""
 STATUS = {"loading": "Loading voice model", "idle": "Ready", "speaking": "Speaking", "paused": "Paused"}
+LINGER = 3.0  # seconds a popped-open panel stays after the next reply starts (or the mouse leaves it)
+GWL_EXSTYLE, WS_EX_NOACTIVATE = -20, 0x08000000
 
 
 def work_area():
@@ -49,17 +53,30 @@ class UI:
         self.calls.put(lambda: self.panel.toggle())
 
     def _run(self):
-        self.root = tk.Tk()
-        self.root.withdraw()
-        self.panel = Panel(self)
-        self.glow = Glow(self.root, self.player, self.tray)
-        self.highlight = Highlight(self.root, self.player)
+        try:
+            self.root = tk.Tk()
+            self.root.withdraw()
+            self.panel = Panel(self)
+            self.glow = Glow(self.root, self.player, self.tray)
+            self.highlight = Highlight(self.root, self.player)
+            self.root.update()
+        finally:
+            # The server locked foreground changes while starting, so making these windows didn't take
+            # the focus (speak_server.main); now that they exist (or failed to), lift the lock for everyone
+            ctypes.windll.user32.LockSetForegroundWindow(2)  # LSFW_UNLOCK
         self._poll()
         self.root.mainloop()
 
     def _poll(self):
         while not self.calls.empty():
-            self.calls.get()()
+            try:
+                self.calls.get()()
+            except Exception as e:  # never let one call stop the poll loop
+                print(f"Panel error: {e}", flush=True)
+        try:
+            self.panel.watch_handoff()
+        except Exception as e:
+            print(f"Panel error: {e}", flush=True)
         self.root.after(100, self._poll)
 
 
@@ -68,6 +85,11 @@ class Panel:
         self.ui = ui
         player = ui.player
         self.hidden_at = 0.0
+        self.popped = False      # opened by a handoff, not by the user
+        self.popped_for = None   # the waiting reply it was last popped open for
+        self.tick_id = None      # the pending refresh, so showing again doesn't start a second loop
+        self.notice = ("", 0.0)  # a short message shown over the status until its time
+        self.close_at = 0.0
         self.win = win = tk.Toplevel(ui.root, bg=BG, padx=14, pady=12,
                                      highlightthickness=1, highlightbackground="#3a3a3a")
         win.withdraw()
@@ -87,7 +109,7 @@ class Panel:
 
         controls = tk.Frame(win, bg=BG)
         controls.pack(pady=(12, 8))
-        self.play = self.button(controls, PLAY, "Play", player.toggle_pause)
+        self.play = self.button(controls, PLAY, "Play", self.play_pressed)
         self.button(controls, PARAGRAPH, "Paragraph", player.skip_paragraph)
         self.button(controls, NEXT, "Reply", player.next_reply)
         self.button(controls, STOP, "Stop all", player.stop)
@@ -142,7 +164,8 @@ class Panel:
         elif time.monotonic() - self.hidden_at > 0.3:  # the tray click that just closed it by focus loss
             self.show()
 
-    def show(self):
+    def show(self, popped=False):
+        """Open by the mouse pointer, focused; or popped=True: by the tray, leaving the focus where it is."""
         state = speak.load_state()
         self.speed.configure(text=f"{state['speed']:.1f}×")
         self.show_glow(state.get("glow", True))
@@ -151,43 +174,99 @@ class Panel:
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
         px, py = self.win.winfo_pointerxy()
         left, top, right, bottom = work_area()
-        x = min(max(px - w // 2, left + 8), right - w - 8)
-        y = bottom - h - 8 if py > (top + bottom) / 2 else top + 8  # taskbar at the bottom or top
+        if popped:  # by the tray: the corner of the work area next to the taskbar
+            x = left + 8 if left > 0 else right - w - 8   # taskbar on the left
+            y = top + 8 if top > 0 else bottom - h - 8    # taskbar at the top
+        else:
+            x = min(max(px - w // 2, left + 8), right - w - 8)
+            y = bottom - h - 8 if py > (top + bottom) / 2 else top + 8  # taskbar at the bottom or top
         self.win.geometry(f"+{x}+{y}")
+        self._set_no_activate(popped)
+        self.popped, self.close_at = popped, time.monotonic() + LINGER
         self.win.deiconify()
+        self._set_no_activate(popped)  # again, in case mapping the window reset its styles
         self.win.lift()
-        self.win.focus_force()
-        self._tick()
+        if not popped:
+            self.win.focus_force()
+        if self.tick_id is None:  # on the next turn of the loop: a first show maps the window only then
+            self.tick_id = self.win.after(80, self._tick)
 
     def hide(self):
+        self.popped = False
         if self.win.winfo_viewable():
             self.win.withdraw()
             self.hidden_at = time.monotonic()
 
+    def watch_handoff(self):
+        """Pop open when the next queued reply is about to start; once it plays, close again after
+        LINGER seconds, unless paused or the mouse is over the panel."""
+        player = self.ui.player
+        waiting = player.waiting
+        if waiting is not None and waiting is not self.popped_for:
+            if not self.win.winfo_viewable():
+                self.show(popped=True)
+            self.popped_for = waiting  # after show(): if it failed, the next call tries again
+        if not self.popped or not self.win.winfo_viewable():
+            return
+        if player.waiting is not None or player.status()[0] == "paused" or self._pointer_inside():
+            self.close_at = time.monotonic() + LINGER
+        elif time.monotonic() > self.close_at:
+            self.hide()
+
+    def _pointer_inside(self):
+        px, py = self.win.winfo_pointerxy()
+        x, y = self.win.winfo_rootx(), self.win.winfo_rooty()
+        return x <= px < x + self.win.winfo_width() and y <= py < y + self.win.winfo_height()
+
+    def _set_no_activate(self, on):
+        """A no-activate window takes clicks but never the focus, so typing stays in the terminal."""
+        user32 = ctypes.windll.user32
+        hwnd = int(self.win.wm_frame(), 16)
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        style = style | WS_EX_NOACTIVATE if on else style & ~WS_EX_NOACTIVATE
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+
     def refresh(self):
-        state, queued, source = self.ui.player.status()
-        self.status.configure(text=STATUS[state] + (f" · {source}" if source else "")
-                              + (f" · {queued} queued" if queued else ""))
-        speaking = state == "speaking"
+        player = self.ui.player
+        state, queued, source = player.status()
+        waiting = player.waiting
+        held = player.held_by
+        if time.monotonic() < self.notice[1]:
+            self.status.configure(text=self.notice[0])
+        elif waiting is not None:  # handoff: the next reply starts in a moment unless paused
+            left = max(0.0, player.wait_until - time.monotonic())
+            when = {"typing": "after you type", "talking": "after the microphone"}.get(held, f"in {left:.1f} s")
+            self.status.configure(text=f"Up next{f' · {waiting.label}' if waiting.label else ''} {when}")
+        else:
+            self.status.configure(text=STATUS[state] + (f" · {source}" if source else "")
+                                  + (f" · {queued} queued" if queued else ""))
+        # the button shows what a click does: pause a countdown; play a held or paused reply
+        speaking = state == "speaking" or waiting is not None and not held and state != "paused"
         self.play[0].configure(text=PAUSE if speaking else PLAY)
         self.play[1].configure(text="Pause" if speaking else "Play")
         self.led.itemconfigure(self.dot, fill=hex_color(self.ui.tray.color))
 
     def _tick(self):
+        self.tick_id = None
         if self.win.winfo_viewable():
-            self.refresh()
-            self.win.after(80, self._tick)
+            try:
+                self.refresh()
+            except Exception as e:  # one bad refresh mustn't freeze the open panel
+                print(f"Panel refresh failed: {e}", flush=True)
+            self.tick_id = self.win.after(80, self._tick)
+
+    def play_pressed(self):
+        """Play / pause, as the button showed when clicked; Play starts a reply held for typing or
+        talking."""
+        self.ui.player.press("pause" if self.play[1].cget("text") == "Pause" else "play")
 
     def change_speed(self, delta):
-        state = speak.load_state()
-        state["speed"] = round(min(max(state["speed"] + delta, 0.5), 2.0), 2)
-        speak.save_state(state)
+        state = speak.update_state(
+            lambda s: s.update(speed=round(min(max(s["speed"] + delta, 0.5), 2.0), 2)))
         self.speed.configure(text=f"{state['speed']:.1f}×")
 
     def toggle_glow(self):
-        state = speak.load_state()
-        state["glow"] = not state.get("glow", True)
-        speak.save_state(state)
+        state = speak.update_state(lambda s: s.update(glow=not s.get("glow", True)))
         self.show_glow(state["glow"])
 
     def show_glow(self, on):
@@ -198,9 +277,9 @@ class Panel:
             text = clean(self.win.clipboard_get())
         except tk.TclError:  # empty, or not text
             text = ""
-        reply = self.ui.player.say(text, {"label": "Clipboard"}) if text else None
+        reply = self.ui.player.say(text, {"label": "Clipboard", "immediate": True}) if text else None
         if not reply:
-            self.status.configure(text="Clipboard has no text")
+            self.notice = ("Clipboard has no text", time.monotonic() + 2.5)
             return
         self.hide()
         Reader(self.ui, reply)
@@ -252,14 +331,14 @@ class Reader:
         player, reply = self.ui.player, self.reply
         if reply.cancelled and player.current is not reply:  # finished, skipped or stopped
             self._mark(len(self.spans))
-            self.win.after(2000, self.win.destroy)
+            self.ui.root.after(2000, lambda: self.win.winfo_exists() and self.win.destroy())
             return
         title = "Speak: reading clipboard" if player.current is reply else "Speak: clipboard, waiting its turn"
         if self.win.title() != title:
             self.win.title(title)
         if player.current is reply and reply.index != self.shown:
             self._mark(reply.index)
-        self.win.after(100, self._tick)
+        self.ui.root.after(100, self._tick)
 
     def _mark(self, index):
         self.shown = index

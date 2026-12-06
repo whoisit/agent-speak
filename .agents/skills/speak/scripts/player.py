@@ -3,21 +3,31 @@
 Each reply is split into chunks (speak.split_chunks) that grow from one sentence to a few short
 paragraphs. A producer thread synthesizes a few chunks ahead of playback; audio goes through one
 sounddevice stream so pausing keeps the exact position.
+
+When a reply ends on its own and another is queued, the next one waits state["handoff"] seconds
+first (the handoff), while the panel pops open so it can be paused before it starts. Any reply,
+the first one too, waits while the user types (until TYPING_GAP seconds after the last key) or an
+app is using the microphone, so it doesn't talk over someone writing or dictating, with the panel
+open meanwhile. A reply the user asked for just now (the clipboard, /speak test) starts at once.
 """
 import os
 import shutil
 import tempfile
 import threading
+import time
 from collections import deque
 
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
 
+import activity
 import speak
 
 RATE = 24000      # Kokoro's native rate; other engines are resampled to it
 LOOKAHEAD = 3     # chunks synthesized ahead of the one playing
+MIC_HOLD = 60     # most seconds a reply waits for the microphone to be free
+TYPING_GAP = 3.0  # seconds without a key, click or scroll before typing counts as finished
 
 
 def load_audio(path):
@@ -29,7 +39,7 @@ def load_audio(path):
     return data
 
 
-SOURCE_KEYS = ("session", "label", "project", "agent", "window", "engine", "voice")
+SOURCE_KEYS = ("session", "label", "project", "agent", "window", "engine", "voice", "immediate")
 
 
 class Reply:
@@ -42,6 +52,7 @@ class Reply:
         self.window = source.get("window")     # handle of the session's window, for the glow
         self.engine = source.get("engine")     # speak.py --engine / --voice; None = from state
         self.voice = source.get("voice")
+        self.immediate = bool(source.get("immediate"))  # asked for just now: never held for typing
         self.paragraphs = speak.paragraphs(text)
         # (first paragraph index, text with one line per paragraph, pause after) per chunk
         self.chunks = speak.split_chunks(self.paragraphs)
@@ -59,6 +70,11 @@ class Player:
         self.current = None
         self.paused = False
         self.running = True
+        self.waiting = None    # the next reply, during its handoff pause
+        self.wait_until = 0.0  # when that pause ends (time.monotonic())
+        self.held_by = None    # "typing" or "talking" while the pause is held past its time
+        self.start_now = False # Play / Reply pressed during the pause
+        activity.start()
         self.loaded = threading.Event()  # set once Kokoro is in memory
         # Playback buffer shared with the audio callback, guarded by its own short-held lock
         self.buf_lock = threading.Lock()
@@ -85,9 +101,22 @@ class Player:
             return None
         speak.stop_standalone()  # a standalone speak.py may still be playing
         with self.cond:
+            if not self.running:  # shutting down: the caller should hand it to a new server
+                return None
             self.queue.append(reply)
             self.cond.notify_all()
         return reply
+
+    def press(self, shown):
+        """The panel's play/pause button, acting on what it showed ("play" or "pause") when clicked,
+        decided under the lock: a hold or a reply that starts meanwhile can't turn Play into a skip
+        or Pause into a start."""
+        with self.cond:  # an RLock: toggle_pause takes it again
+            if shown == "play" and self.waiting is not None:
+                self.start_now = True  # a reply held for typing or talking starts now
+                self.cond.notify_all()
+            elif self.paused == (shown == "play"):
+                self.toggle_pause()
 
     def toggle_pause(self):
         with self.cond:
@@ -109,7 +138,9 @@ class Player:
                 self.cond.notify_all()
 
     def next_reply(self):
+        """Skip to the next reply; during a handoff, start the waiting one now."""
         with self.cond:
+            self.start_now = True
             self._cancel_current()
             self.cond.notify_all()
 
@@ -128,6 +159,7 @@ class Player:
         with self.cond:
             self.queue.clear()
             self._cancel_current()
+            self.paused = False
             self.cond.notify_all()
 
     def shutdown(self):
@@ -192,23 +224,76 @@ class Player:
 
     def _run(self):
         self.loaded.wait()
+        handoff = False  # the last reply ended on its own (not skipped or stopped)
         while True:
             with self.cond:
                 while self.running and (not self.queue or self.paused and not self.current):
+                    handoff = False  # stopped, emptied or paused since: the next start isn't a handoff
+                    if not self.queue:
+                        self._stop_stream()  # it was left running for a next reply that's gone
                     self.cond.wait()
                 if not self.running:
                     return
+                was_handoff, handoff = handoff, False
+                if not self._hold(was_handoff):
+                    if not self.queue:  # stopped meanwhile: the stream may have been left running
+                        self._stop_stream()
+                    continue  # paused or emptied meanwhile: wait above
                 self.current = reply = self.queue.popleft()
             try:
                 self._play_reply(reply)
             except Exception as e:
                 print(f"Playback error: {e}", flush=True)
             with self.cond:
+                handoff = not reply.cancelled and bool(self.queue)  # ended on its own, another waiting
                 reply.cancelled = True
                 self.current = None
-                if not self.queue and self.stream.active:
-                    self.stream.stop()
+                if not self.queue:  # else it keeps running for the next reply, without a click
+                    self._stop_stream()
                 self.cond.notify_all()
+
+    def _stop_stream(self):
+        if self.stream.active:
+            try:
+                self.stream.stop()
+            except sd.PortAudioError as e:  # e.g. the output device went away
+                print(f"Audio stream error: {e}", flush=True)
+
+    def _hold(self, handoff):
+        """Hold the next reply while the user types or talks, and after another reply (a handoff)
+        for state["handoff"] seconds first; meanwhile self.waiting is set, so the panel pops open.
+        state["handoff"] 0 turns all of it off. Called with self.cond held. False if it shouldn't
+        start now: paused, stopped or quitting during the hold."""
+        try:
+            seconds = min(max(float(speak.load_state().get("handoff", speak.DEFAULT_STATE["handoff"])), 0.0), 10.0)
+        except (TypeError, ValueError):
+            seconds = 0.0
+        busy = lambda: (time.monotonic() < activity.last_typed() + TYPING_GAP or activity.microphone_in_use())
+        if seconds and not self.queue[0].immediate and (handoff or busy()):
+            self.waiting = self.queue[0]
+            self.start_now = False
+            now = time.monotonic()
+            self.wait_until = base = now + seconds if handoff else now
+            self.cond.notify_all()
+            while self.running and not self.paused and self.queue and not self.start_now:
+                self.waiting = self.queue[0]  # the one waiting may have been cancelled: hold the next
+                if self.waiting.immediate:
+                    break
+                now = time.monotonic()
+                typed_until = activity.last_typed() + TYPING_GAP
+                # an app may keep the microphone open (a call) or Windows may not have noted that
+                # it stopped: hold for it at most MIC_HOLD seconds
+                talking = activity.microphone_in_use() and now < base + MIC_HOLD
+                self.wait_until = max(self.wait_until, typed_until, now + TYPING_GAP if talking else 0.0)  # and a moment after
+                # held: the start now depends on the user, not on the pause's own time
+                self.held_by = ("talking" if talking else
+                                "typing" if typed_until > base and typed_until >= self.wait_until else None)
+                left = self.wait_until - now
+                if left <= 0:
+                    break
+                self.cond.wait(min(left, 0.1))
+            self.waiting = self.held_by = None
+        return self.running and not self.paused and bool(self.queue)
 
     def _play_reply(self, reply):
         threading.Thread(target=self._synthesize, args=(reply,), daemon=True).start()
@@ -224,26 +309,37 @@ class Player:
             if isinstance(audio, Exception):  # skip just this chunk; the rest of the reply still plays
                 print(f"Error synthesizing speech: {audio}", flush=True)
                 audio = None
-            if audio is not None and not (reply.cancelled or reply.skip_paragraph):
-                self._play_buffer(audio)
+            if audio is not None:
+                self._play_buffer(reply, audio)
             if reply.skip_paragraph:
                 reply.skip_paragraph = False
                 i = speak.next_paragraph(reply.chunks, i)
             else:
                 i += 1
 
-    def _play_buffer(self, audio):
-        with self.buf_lock:
-            self.buf, self.pos = audio, 0
-            self.buf_done.clear()
+    def _play_buffer(self, reply, audio):
+        """Play one chunk to its end, unless the reply is stopped or skipped first. The check and
+        the hand-over to the audio callback happen under self.cond, which every stop and skip holds
+        while it interrupts, so none can land in between and be lost."""
         with self.cond:
+            if reply.cancelled or reply.skip_paragraph:
+                return
+            with self.buf_lock:
+                self.buf, self.pos = audio, 0
+                self.buf_done.clear()
             if not self.paused and not self.stream.active:
                 self.stream.start()
         self.buf_done.wait()
 
     def _synthesize(self, reply):
-        state = speak.voices_for(speak.load_state(), reply.session, reply.project, reply.agent)
-        synth = speak.Synthesizer(state, reply.engine or state["engine"], reply.voice, speak.VOICE_MODEL)
+        try:
+            state = speak.voices_for(speak.load_state(), reply.session, reply.project, reply.agent)
+            synth = speak.Synthesizer(state, reply.engine or state["engine"], reply.voice, speak.VOICE_MODEL)
+        except Exception as e:  # e.g. an unknown engine: fail every chunk rather than leave the player waiting
+            for i in range(len(reply.chunks)):
+                reply.audio[i] = e
+                reply.ready[i].set()
+            return
         tmp_dir = None
 
         def chunk_path(i):

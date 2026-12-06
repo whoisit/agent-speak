@@ -21,17 +21,42 @@ HOOKS_PATH = os.path.join(CONFIG_DIR, "hooks.json")
 
 def cmd_path(path):
     """Unquoted path for Antigravity's cmd /c runner (Go escapes quotes as \\", which cmd rejects)."""
-    if " " in path and os.name == "nt":
-        buf = ctypes.create_unicode_buffer(260)
-        if ctypes.windll.kernel32.GetShortPathNameW(path, buf, 260):
-            return buf.value.replace("\\", "/")
-    return path
+    if " " not in path:
+        return path
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
+    short = buf.value.replace("\\", "/") if 0 < n < len(buf) else ""
+    if not short or " " in short:  # 8.3 names are off on this drive: no space-free form exists
+        sys.exit(f"Can't install: {path} has a space, and its drive has no short (8.3) names to avoid "
+                 "it. Move the Speak folder (and its venv) to a path without spaces and run this again.")
+    return short
 
 
 HOOKS = {  # event -> script; the prompt hook answers /speak itself so it never costs a model turn
     "Stop": "agy_stop_hook.py",
     "PreInvocation": "agy_prompt_hook.py",
 }
+
+
+def save_json(path, data):
+    """Write to a temp file and swap it in: a failure midway never leaves a truncated config."""
+    tmp = path + ".speak-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+# Everything that can fail comes first, so a failed install leaves the old one as it was
+commands = {event: f"{cmd_path(PY)} {cmd_path(SCRIPTS + '/' + script)}" for event, script in HOOKS.items()}
+hooks = {}
+if os.path.exists(HOOKS_PATH):
+    try:
+        with open(HOOKS_PATH, "r", encoding="utf-8-sig") as f:  # -sig: a file saved with a BOM still reads
+            hooks = json.load(f)
+    except ValueError as e:
+        sys.exit(f"Can't install: {HOOKS_PATH} isn't valid JSON ({e}). Fix or remove it, then run this again.")
+    if not isinstance(hooks, dict):
+        sys.exit(f"Can't install: {HOOKS_PATH} doesn't hold a JSON object.")
 
 # Global skill: the repo's SKILL.md with its repo-relative paths made absolute
 with open(SKILL_SRC, "r", encoding="utf-8") as f:
@@ -51,18 +76,14 @@ if os.path.isdir(old_scripts):
     shutil.rmtree(old_scripts)
     print("Removed the old copied scripts from ~/.gemini/config/skills/speak/scripts")
 
-hooks = {}
 if os.path.exists(HOOKS_PATH):
-    shutil.copyfile(HOOKS_PATH, HOOKS_PATH + ".bak-speak")
-    with open(HOOKS_PATH, "r", encoding="utf-8") as f:
-        hooks = json.load(f)
+    if not os.path.exists(HOOKS_PATH + ".bak-speak"):  # keep the copy from before the first install
+        shutil.copyfile(HOOKS_PATH, HOOKS_PATH + ".bak-speak")
+    shutil.copyfile(HOOKS_PATH, HOOKS_PATH + ".bak-speak-last")  # and the one from just before this run
 hooks.pop("speak-stop", None)
-hooks["speak"] = {
-    event: [{"type": "command", "command": f"{cmd_path(PY)} {cmd_path(SCRIPTS + '/' + script)}", "timeout": 10}]
-    for event, script in HOOKS.items()
-}
-with open(HOOKS_PATH, "w", encoding="utf-8") as f:
-    json.dump(hooks, f, indent=2)
+hooks["speak"] = {event: [{"type": "command", "command": command, "timeout": 10}]
+                  for event, command in commands.items()}
+save_json(HOOKS_PATH, hooks)
 print("Installed the Stop and PreInvocation hooks in ~/.gemini/config/hooks.json (backup: hooks.json.bak-speak)")
 
 print("Done. Restart Antigravity, then try /speak on and /speak test.")

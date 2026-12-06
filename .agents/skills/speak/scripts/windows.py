@@ -18,6 +18,9 @@ shell32 = ctypes.WinDLL("shell32")
 user32.GetWindow.restype = w.HWND
 user32.GetForegroundWindow.restype = w.HWND
 kernel32.GetConsoleWindow.restype = w.HWND
+kernel32.CreateToolhelp32Snapshot.restype = w.HANDLE
+kernel32.CreateToolhelp32Snapshot.argtypes = (w.DWORD, w.DWORD)
+kernel32.Process32First.argtypes = kernel32.Process32Next.argtypes = (w.HANDLE, ctypes.c_void_p)
 kernel32.OpenProcess.restype = w.HANDLE
 kernel32.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
 kernel32.CloseHandle.argtypes = (w.HANDLE,)
@@ -42,13 +45,17 @@ class _Process(ctypes.Structure):
 def _processes():
     """{pid: (parent pid, exe name)} for every running process."""
     snap = kernel32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == w.HANDLE(-1).value:  # INVALID_HANDLE_VALUE
+        raise OSError("can't list processes")
     entry, procs = _Process(), {}
     entry.dwSize = ctypes.sizeof(_Process)
-    ok = kernel32.Process32First(snap, ctypes.byref(entry))
-    while ok:
-        procs[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile.decode("mbcs", "ignore"))
-        ok = kernel32.Process32Next(snap, ctypes.byref(entry))
-    kernel32.CloseHandle(snap)
+    try:
+        ok = kernel32.Process32First(snap, ctypes.byref(entry))
+        while ok:
+            procs[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile.decode("mbcs", "ignore"))
+            ok = kernel32.Process32Next(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
     return procs
 
 
@@ -57,6 +64,7 @@ def _parents():
     return {pid: parent for pid, (parent, _) in _processes().items()}
 
 
+SHELLS = {"explorer.exe", "sihost.exe", "svchost.exe", "services.exe", "winlogon.exe", "userinit.exe"}
 AGENT_EXES = {"claude.exe": "claude", "agy.exe": "antigravity", "antigravity.exe": "antigravity"}
 
 
@@ -166,15 +174,19 @@ def session_window():
         hwnd = _console_window()
         if hwnd:
             return hwnd
-        ancestors = list(_ancestors())
-        for pid in ancestors:  # hooks usually run without a console: borrow the agent's
+        names = {pid: name.lower() for pid, (_, name) in _processes().items()}
+        # Up from here, the nearest of: an ancestor's console (hooks usually run without one: borrow
+        # the agent's) or an ancestor's own window (an app such as an IDE). Stopping at the first
+        # keeps a terminal that launched that app, further up, from being taken instead.
+        for pid in _ancestors():
+            if names.get(pid) in SHELLS:  # past the app the agent runs in: File Explorer or the desktop
+                break
             kernel32.FreeConsole()
             if kernel32.AttachConsole(pid):
                 hwnd = _console_window()
                 kernel32.FreeConsole()
                 if hwnd:
                     return hwnd
-        for pid in ancestors:
             hwnd = _process_window(pid)
             if hwnd:
                 return hwnd
@@ -195,5 +207,16 @@ def frame_rect(hwnd):
     rect = w.RECT()
     if dwmapi.DwmGetWindowAttribute(w.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS,
                                     ctypes.byref(rect), ctypes.sizeof(rect)):
-        user32.GetWindowRect(w.HWND(hwnd), ctypes.byref(rect))
+        if not user32.GetWindowRect(w.HWND(hwnd), ctypes.byref(rect)):
+            return None  # closed meanwhile
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+TERMINAL_CLASSES = {"CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"}  # Windows Terminal, classic console
+
+
+def is_terminal(hwnd):
+    """True for a terminal window, whose text the highlight can read. Other apps are left alone:
+    reading an app such as VS Code through UI Automation switches on its (slow) accessibility mode."""
+    name = ctypes.create_unicode_buffer(256)
+    return bool(user32.GetClassNameW(w.HWND(hwnd), name, 256)) and name.value in TERMINAL_CLASSES

@@ -69,6 +69,7 @@ switching from Chirp 3 HD to WaveNet at 900K characters, and to Kokoro at 3.8M W
 | `/speak glow line opacity 100` | Opacity of the line alone, in percent (1–100) |
 | `/speak glow line color #e0f0ff` | Color of the line's hot core; it turns to the glow's blue as it fades |
 | `/speak highlight on\|off` | Highlight the sentence being read, in place, in the session's terminal (Windows Terminal and the classic console; see below) |
+| `/speak handoff 1.5` | When a reply ends and another is queued, wait this many seconds (up to 10) before the next one. Any reply also waits while you type or talk (see [Tray panel](#tray-panel)). `0` turns both off: replies start at once |
 | `/speak idle 20` | Unload the voice model after this many minutes without speech (`0` = keep it loaded) |
 
 Only your own interactive sessions speak. Headless runs (`agy -p` / `--print` / `--prompt`, `claude -p`,
@@ -81,6 +82,17 @@ run, start it with the environment variable `SPEAK_UNATTENDED=1`.
 Left-click the tray LED for play / pause, **Paragraph** (skip ahead), **Reply** (move on to the next
 queued reply), stop and clear, speed, glow on/off, and **Read clipboard**, which reads the copied text
 in a window that highlights each sentence as it is spoken. Right-click for the same controls as a menu.
+
+When a reply ends and another one is queued, the panel pops open by the tray for a moment
+(`/speak handoff`, 1.5 s by default) before the next reply starts, so you can pause it with one click.
+
+A reply never talks over you: while you're typing, any reply (the first one too) waits until you've
+stopped for 3 seconds, and while an app is using the microphone (dictation, a voice prompt, a call),
+until the microphone is off. The panel pops open meanwhile with "Up next · after you type".
+**Play** starts a reply held like this, **Reply** starts the next reply at once. The clipboard
+reading and `/speak test` start at once, since you just asked for them. The panel doesn't take the
+focus, so you can keep typing, and it closes again a few seconds after the reply starts. Keys,
+clicks and the scroll wheel count as typing; moving the mouse doesn't.
 
 ## How it works
 
@@ -119,6 +131,7 @@ in a window that highlights each sentence as it is spoken. Right-click for the s
     ├── speak_ctl.py         /speak commands
     ├── speak_server.py      background server: socket, tray, model
     ├── player.py            queue, playback, pause / skip
+    ├── activity.py          is the user typing or talking (holds the next reply)
     ├── speak.py             engines, settings, and a one-off command line: speak.py "text"
     ├── textclean.py         markdown → speakable text
     ├── tray.py, ui.py       tray LED, control panel, clipboard reader

@@ -35,10 +35,10 @@ def sentence_at(chunk, progress):
     sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n", chunk) if words(s)]
     total = sum(len(s) for s in sentences) or 1
     first, heard = 0, 0
-    for s in sentences:
+    for i, s in enumerate(sentences):
         count = len(words(s))
         heard += len(s)
-        if heard / total > progress or s is sentences[-1]:
+        if heard / total > progress or i == len(sentences) - 1:
             return first, first + count - 1
         first += count
     return 0, -1
@@ -79,8 +79,11 @@ class Highlight:
     def _tick(self):
         try:
             self._update()
+            self.last_error = None
         except Exception as e:  # never let a bad frame stop the loop
-            print(f"Highlight error: {e}", flush=True)
+            if str(e) != getattr(self, "last_error", None):  # once, not 25 times a second
+                print(f"Highlight error: {e}", flush=True)
+                self.last_error = str(e)
         self.overlay.win.after(1000 // FPS, self._tick)
 
     def _update(self):
@@ -93,8 +96,8 @@ class Highlight:
             return
         now = time.monotonic()
         if now - self.checked > SETTINGS_EVERY:
+            self.checked = now  # first, so an unreadable file is retried once a second, not every frame
             self.enabled = speak.load_state().get("highlight", True)
-            self.checked = now
         job = None
         if self.enabled and reply and reply.window and player.status()[0] in ("speaking", "paused"):
             index = reply.index
@@ -144,7 +147,8 @@ class Highlight:
             boxes = None
             try:
                 rect = windows.frame_rect(window)
-                rects = screen.find(window, reply.chunks[index][1], first, last) if rect else []
+                rects = (screen.find(window, reply.chunks[index][1], first, last)
+                         if rect and windows.is_terminal(window) else [])
                 if rects:
                     boxes = [(l - rect[0], t - rect[1], r - rect[0], b - rect[1]) for l, t, r, b in rects]
                 last_error = None

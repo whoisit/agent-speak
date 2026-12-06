@@ -45,13 +45,14 @@ def extract_last_reply(transcript_path):
                         for tc in entry.get("tool_calls") or []:
                             if tc.get("name") == "run_command":
                                 cmd_str = str((tc.get("args") or {}).get("CommandLine", ""))
-                                if re.search(r'python(?:\.exe)?["\\\s]+[^"\n]*speak\.py\b', cmd_str, re.I) or re.search(
+                                if re.search(r'python(?:\.exe)?["\\\s]+[^"\n]*(?<![\w-])speak\.py\b', cmd_str, re.I) or re.search(
                                     r'speak_ctl\.py["\\\s]+test\b', cmd_str, re.I
                                 ):
                                     already_spoke = True
+                        # every step of the turn replaces it: a last step without text speaks
+                        # nothing, rather than an interim "Let me check..." from earlier on
                         content = entry.get("content")
-                        if isinstance(content, str) and content.strip():
-                            last_text = content
+                        last_text = content if isinstance(content, str) else ""
                 if in_user_turn or chunk_size >= size:
                     return last_text, already_spoke
     except Exception:
@@ -65,6 +66,8 @@ def run():
         data = json.loads(raw) if raw.strip() else {}
     except Exception:
         data = {}
+    if not isinstance(data, dict):
+        return
 
     if data.get("terminationReason") not in (None, "", "NO_TOOL_CALL"):
         return
@@ -103,8 +106,8 @@ def main():
     sys.stdout = sys.stderr
     try:
         run()
-    except Exception as exc:
-        print(f"agy_stop_hook error: {exc}", file=sys.stderr)
+    except (Exception, SystemExit) as exc:
+        print(f"agy_stop_hook error: {ascii(exc)}", file=sys.stderr)  # ascii(): never fails to print
     finally:
         real_stdout.write('{"decision": "allow"}\n')
         real_stdout.flush()

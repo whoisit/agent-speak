@@ -45,14 +45,28 @@ def last_reply_from_transcript(path):
 
 def main():
     try:
+        run()
+    except (Exception, SystemExit) as e:  # a hook must never fail the agent's turn
+        print(f"speak: {ascii(e)}", file=sys.stderr)  # ascii(): never fails to print
+
+
+def run():
+    try:
         data = json.load(sys.stdin.buffer)  # raw bytes: Windows would decode stdin as cp1252, mangling – into â€“
     except Exception:
         data = {}
+    if not isinstance(data, dict):
+        return
     cwd = data.get("cwd") or ""
     from speak import is_enabled
     if not is_enabled(session=data.get("session_id"), project=cwd or None, agent="claude"):
         return
-    reply = data.get("last_assistant_message") or last_reply_from_transcript(data.get("transcript_path", ""))
+    # The transcript only stands in when Claude Code doesn't send the reply at all; an empty one
+    # (a turn that ended without text) must not bring back an older reply
+    if "last_assistant_message" in data:
+        reply = data.get("last_assistant_message") or ""
+    else:
+        reply = last_reply_from_transcript(data.get("transcript_path", ""))
     if not reply:
         return
     from textclean import clean
@@ -65,7 +79,7 @@ def main():
     # and can each have their own voice and glow around their own window
     cwd = data.get("cwd") or ""
     source = {"session": data.get("session_id"), "project": cwd or None, "agent": "claude",
-              "label": os.path.basename(os.path.normpath(cwd)) if cwd else "Claude",
+              "label": (os.path.basename(os.path.normpath(cwd)) or cwd) if cwd else "Claude",  # C:\ has no basename
               "window": windows.session_window()}
     # Server not running (after a reboot or the tray's Quit): start it with this reply
     if not speak_server.request({"cmd": "speak", "text": text, **source}):

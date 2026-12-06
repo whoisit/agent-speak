@@ -80,6 +80,10 @@ class Overlay:
         paint(pixels) fills a zeroed (height, width, 4) BGRA array, premultiplied by alpha. It's only
         called when the size or `key` (whatever the picture depends on) changed since the last time.
         """
+        if width < 1 or height < 1:  # nothing to draw (and no bitmap can be made for it)
+            if self.shown:
+                self.hide()
+            return
         self.win.geometry(f"{width}x{height}+{x}+{y}")  # keep Tk's idea of the window in step
         if not self.shown:
             self.win.deiconify()
@@ -130,8 +134,8 @@ class Overlay:
         if not bitmap:
             gdi32.DeleteDC(dc)
             raise RuntimeError("CreateDIBSection failed")
+        old = gdi32.SelectObject(dc, bitmap)
         try:
-            old = gdi32.SelectObject(dc, bitmap)
             pixels = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)),
                                            (height, width, 4))
             pixels[:] = 0
@@ -140,8 +144,8 @@ class Overlay:
                                             ctypes.byref(w.SIZE(width, height)), dc,
                                             ctypes.byref(w.POINT(0, 0)), 0, ctypes.byref(self._blend()),
                                             ULW_ALPHA)
-            gdi32.SelectObject(dc, old)
         finally:
+            gdi32.SelectObject(dc, old)  # a bitmap still selected into a DC can't be deleted
             gdi32.DeleteObject(bitmap)
             gdi32.DeleteDC(dc)
         if not ok:

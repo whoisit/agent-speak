@@ -51,7 +51,12 @@ def main(args):
                 download(PIPER_ZIP_URL, archive)
                 with zipfile.ZipFile(archive) as z:
                     z.extractall(tmp)
-                shutil.copytree(os.path.join(tmp, "piper"), os.path.dirname(PIPER_EXE), dirs_exist_ok=True)
+                # piper.exe last: it marks the install as complete ("Already there" above), so an
+                # interrupted copy is redone next time instead of leaving Piper without its DLLs
+                src = os.path.join(tmp, "piper")
+                shutil.copytree(src, os.path.dirname(PIPER_EXE), dirs_exist_ok=True,
+                                ignore=lambda d, names: ["piper.exe"] if d == src else [])
+                shutil.copy2(os.path.join(src, "piper.exe"), PIPER_EXE)
         download(PIPER_VOICE_URL, VOICE_MODEL)
         download(PIPER_VOICE_URL + ".json", VOICE_MODEL + ".json")
     if "--full" in args:

@@ -79,7 +79,8 @@ class Tray:
             item(lambda _: "Resume" if self.player.paused else "Pause",
                  lambda: self.player.toggle_pause()),
             item("Skip paragraph", lambda: self.player.skip_paragraph(), enabled=speaking),
-            item("Next reply", lambda: self.player.next_reply(), enabled=speaking),
+            item("Next reply", lambda: self.player.next_reply(),
+                 enabled=lambda _: speaking(_) or self.player.waiting is not None),
             item("Stop and clear queue", lambda: self.player.stop(),
                  enabled=lambda _: speaking(_) or bool(self.player.queue)),
             pystray.Menu.SEPARATOR,
@@ -92,38 +93,54 @@ class Tray:
         self.icon.run(setup=self._setup)
 
     def stop(self):
+        self.stopped = True  # pystray ignores stop() until run() is under way: _setup checks this
         self.icon.stop()
 
     def _setup(self, icon):
+        if getattr(self, "stopped", False):  # a shutdown came in while starting
+            icon.stop()
+            return
         icon.visible = True
         threading.Thread(target=self._animate, daemon=True).start()
 
     def _animate(self):
         glow, shown, last_status = 0.0, None, None
         while self.icon.visible:
-            state, queued, source = self.player.status()
-            if state == "speaking":
-                fps = SPEAKING_FPS
-                level = min(1.0, math.sqrt(self.player.read_level() / FULL_SCALE_RMS))
-                glow = max(level, glow * math.exp(-1 / (fps * RELEASE)))  # instant attack, smooth release
-                index = round(glow * (LEVELS - 1))
-            elif state == "paused":
-                fps = PAUSED_FPS
-                breath = (1 - math.cos(time.monotonic() * math.pi)) / 2  # 2 s cycle
-                index = 1 + round(breath * 6)
-            else:
-                fps, glow = IDLE_FPS, 0.0
-                index = None if state == "loading" else IDLE_LEVEL
-            image = self.grey if index is None else self.levels[index]
-            self.color = GREY if index is None else self.colors[index]
-            self.brightness = 0.0 if index is None else index / (LEVELS - 1)
-            if image is not shown:
-                self.icon.icon = shown = image
-            if (state, queued, source) != last_status:
-                last_status = (state, queued, source)
-                label = {"loading": "loading voice model", "idle": "ready", "speaking": "speaking",
-                         "paused": "paused"}[state]
-                self.icon.title = (f"Speak: {label}" + (f" · {source}" if source else "")
-                                   + (f" ({queued} queued)" if queued else ""))
-                self.icon.update_menu()
+            try:
+                glow, shown, last_status, fps = self._frame(glow, shown, last_status)
+            except Exception as e:  # e.g. Explorer restarting: carry on, and resend everything once it's back
+                print(f"Tray update failed: {e}", flush=True)
+                shown = last_status = None
+                fps = 1
             time.sleep(1 / fps)
+
+    def _frame(self, glow, shown, last_status):
+        """One step of the LED animation; returns the state the next step starts from."""
+        state, queued, source = self.player.status()
+        if state == "speaking":
+            fps = SPEAKING_FPS
+            level = min(1.0, math.sqrt(self.player.read_level() / FULL_SCALE_RMS))
+            glow = max(level, glow * math.exp(-1 / (fps * RELEASE)))  # instant attack, smooth release
+            index = round(glow * (LEVELS - 1))
+        elif state == "paused":
+            fps = PAUSED_FPS
+            breath = (1 - math.cos(time.monotonic() * math.pi)) / 2  # 2 s cycle
+            index = 1 + round(breath * 6)
+        else:
+            fps, glow = IDLE_FPS, 0.0
+            index = None if state == "loading" else IDLE_LEVEL
+        image = self.grey if index is None else self.levels[index]
+        self.color = GREY if index is None else self.colors[index]
+        self.brightness = 0.0 if index is None else index / (LEVELS - 1)
+        if image is not shown:
+            self.icon.icon = shown = image
+        waiting = self.player.waiting is not None  # the menu's Next reply follows the handoff too
+        if (state, queued, source, waiting) != last_status:
+            last_status = (state, queued, source, waiting)
+            label = {"loading": "loading voice model", "idle": "ready", "speaking": "speaking",
+                     "paused": "paused"}[state]
+            title = (f"Speak: {label}" + (f" · {source}" if source else "")
+                     + (f" ({queued} queued)" if queued else ""))
+            self.icon.title = title if len(title) < 128 else title[:126] + "…"  # the tooltip holds 127
+            self.icon.update_menu()
+        return glow, shown, last_status, fps

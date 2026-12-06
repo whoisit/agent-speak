@@ -16,11 +16,13 @@ Every call here blocks on the terminal, so this runs on a worker thread of its o
 import re
 import sys
 import time
+from _ctypes import COMError  # what comtypes raises; importing it here doesn't load comtypes
 
-WORD = re.compile(r"\w+")
+WORD =re.compile(r"\w+")
 MATCH, MISMATCH, GAP = 2, -1, -1   # alignment scores
 MIN_MATCHED = 0.5                  # share of a chunk's words that must be found on screen
 ELEMENTS_EVERY = 2.0               # seconds between re-finding a window's text controls
+TEXT_LIMIT = 200000                # most characters read from one visible range (a full 4K screen is ~60k)
 
 
 def words(text):
@@ -108,15 +110,17 @@ class ScreenText:
                 ranges = pattern.GetVisibleRanges()
                 for k in range(ranges.Length):
                     rng = ranges.GetElement(k)
-                    lines = rng.GetText(-1).split("\r\n")
+                    lines = (rng.GetText(TEXT_LIMIT) or "").split("\r\n")
                     hay, places = [], []
                     for row, line in enumerate(lines):
                         for m in WORD.finditer(line):
                             hay.append(m.group().lower())
                             places.append((row, m.start(), m.end()))
                     result.append((rng, lines, hay, places))
-            except Exception:  # the control went away, e.g. its tab was closed
+            except COMError:  # the control went away, e.g. its tab was closed: look again
                 self.elements = (None, [])
+            except (ValueError, AttributeError):  # nothing visible in it just now (a NULL pointer)
+                continue
         return result
 
     def _text_elements(self, hwnd):
