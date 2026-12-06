@@ -20,7 +20,7 @@ def quoted(path):
 
 COMMAND = f"""---
 description: Spoken replies on/off (Google Chirp 3 HD, Kokoro, Edge, Piper)
-argument-hint: [on|off|default [--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|engine google|kokoro|edge|piper|speed 1.1|glow on|off|glow size <px>|glow corner <px|auto>|highlight on|off|idle <minutes>|model small|full|test]
+argument-hint: [on|off|default [--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|engine google|kokoro|edge|piper|speed 1.1|glow on|off|glow size <px>|glow corner <px|auto>|glow line on|off|width <px>|opacity <1-100>|color <#rrggbb>|highlight on|off|idle <minutes>|model small|full|test]
 allowed-tools: Bash({PY}:*)
 model: haiku
 ---

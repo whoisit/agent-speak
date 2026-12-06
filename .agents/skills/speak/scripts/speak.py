@@ -47,6 +47,10 @@ DEFAULT_STATE = {
     "glow_side": "inside",  # "inside": over the window's edge, fading inward; "outside": around the window
     "glow_opacity": 50,  # percent, for the whole glow
     "glow_corner": "auto",  # window corner radius in pixels at 96 dpi; "auto": rounded on Windows 11 only
+    "glow_line": True,  # a thin bright line on the window's edge, over the soft glow
+    "glow_line_width": 4,  # how far the line fades on each side of the edge, in pixels at 96 dpi
+    "glow_line_opacity": 100,  # percent, for the line alone
+    "glow_line_color": "#e0f0ff",  # the line's hot core; it turns to the glow's blue as it fades
     "highlight": True,  # highlight the sentence being read in the session's terminal
     # Monthly character limits per Google voice family, kept under each free tier
     # (Chirp 3 HD: 1M free, WaveNet: 4M free per the Cloud TTS pricing page)

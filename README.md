@@ -64,6 +64,10 @@ switching from Chirp 3 HD to WaveNet at 900K characters, and to Kokoro at 3.8M W
 | `/speak glow size 100` | How far the glow reaches from the window's edge, in pixels (1–100) |
 | `/speak glow opacity 50` | Opacity of the whole glow, in percent (1–100) |
 | `/speak glow corner 8\|auto` | Corner radius of the window the glow hugs; `auto` is rounded on Windows 11, square on Windows 10. The glow's outer corners are always rounded |
+| `/speak glow line on\|off` | A thin bright line on the window's edge, over the soft glow, fading both inward and outward (default on) |
+| `/speak glow line width 4` | How far the line fades on each side of the edge, in pixels (1–30) |
+| `/speak glow line opacity 100` | Opacity of the line alone, in percent (1–100) |
+| `/speak glow line color #e0f0ff` | Color of the line's hot core; it turns to the glow's blue as it fades |
 | `/speak highlight on\|off` | Highlight the sentence being read, in place, in the session's terminal (Windows Terminal and the classic console; see below) |
 | `/speak idle 20` | Unload the voice model after this many minutes without speech (`0` = keep it loaded) |
 

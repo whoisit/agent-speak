@@ -1,7 +1,7 @@
 """Backend for the Claude Code and Antigravity /speak slash command.
 
 Usage: speak_ctl.py [on|off|default [--session|--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|
-       engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>>|highlight <on|off>|idle <minutes>|model <small|full>|test]
+       engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>|line <on|off|width <px>|opacity <1-100>|color <#rrggbb>>>|highlight <on|off>|idle <minutes>|model <small|full>|test]
 Plain on/off/default and no arguments (toggle) act on this session only; --all sets what every session inherits.
 """
 import os
@@ -175,7 +175,9 @@ def status(state):
         f"server: {'running' if speak_server.request({'cmd': 'ping'}) else 'not running'} | engine: {state['engine']} | "
         f"voice: {voice} | local fallback: Kokoro {state['kokoro_voice']} ({state['kokoro_model']} model) | speed {state['speed']}x | "
         f"glow {'on' if state.get('glow', True) else 'off'} ({state['glow_side']}, {state['glow_size']} px, "
-        f"{state['glow_opacity']}% opacity, corners {state['glow_corner']}) | "
+        f"{state['glow_opacity']}% opacity, corners {state['glow_corner']}; line "
+        + (f"{state['glow_line_width']} px, {state['glow_line_opacity']}%, core {state['glow_line_color']}"
+           if state["glow_line"] else "off") + ") | "
         f"highlight {'on' if state['highlight'] else 'off'} | "
         f"{f'unloads after {idle} min idle' if idle else 'stays loaded'} | "
         f"Google free chars used {usage.get('month') or 'this month'}: {google}"
@@ -266,6 +268,14 @@ def main(args):
     elif cmd == "glow" and re.fullmatch(r"corner (\d+|auto)", arg):
         value = arg.split()[1]
         state["glow_corner"] = value if value == "auto" else min(int(value), 50)
+    elif cmd == "glow" and arg in ("line on", "line off"):
+        state["glow_line"] = arg == "line on"
+    elif cmd == "glow" and re.fullmatch(r"line width \d+", arg):
+        state["glow_line_width"] = min(max(int(arg.split()[2]), 1), 30)
+    elif cmd == "glow" and re.fullmatch(r"line (opacity|intensity) \d+%?", arg):
+        state["glow_line_opacity"] = min(max(int(arg.split()[2].rstrip("%")), 1), 100)
+    elif cmd == "glow" and re.fullmatch(r"line colou?r #?[0-9a-fA-F]{6}", arg):
+        state["glow_line_color"] = "#" + arg.split()[2].lstrip("#").lower()
     elif cmd == "highlight" and arg in ("on", "off"):
         state["highlight"] = arg == "on"
     elif cmd == "model" and arg in ("small", "full"):
@@ -288,7 +298,7 @@ def main(args):
         if not speak_server.request({"cmd": "speak", "text": "This is how I sound.", **source}):
             speak_server.start_detached("This is how I sound.", source)
     elif cmd != "status":
-        print("Usage: /speak [on|off|default [--session|--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>>|highlight <on|off>|idle <minutes>|model <small|full>|test]")
+        print("Usage: /speak [on|off|default [--session|--project|--agent|--all]|status|voices|voice <name|default> [--session|--project|--agent]|engine <google|kokoro|edge|piper>|speed <1.1>|glow <on|off|inside|outside|size <px>|opacity <1-100>|corner <px|auto>|line <on|off|width <px>|opacity <1-100>|color <#rrggbb>>>|highlight <on|off>|idle <minutes>|model <small|full>|test]")
         return
 
     save_state(state)
