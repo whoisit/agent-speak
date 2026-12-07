@@ -59,8 +59,20 @@ class Reply:
         self.audio = [None] * len(self.chunks)
         self.ready = [threading.Event() for _ in self.chunks]
         self.index = 0             # chunk being played
+        self.making = None         # chunk the producer is synthesizing, None between chunks
         self.cancelled = False
         self.skip_paragraph = False
+
+    def restart_at(self, i):
+        """Split the text again from chunk i, which starts a paragraph, so a skip that lands on a
+        chunk not made yet opens with one short sentence, as a new reply does, instead of waiting for
+        a whole full-size chunk. New lists, not changed in place: a producer still making an earlier,
+        skipped chunk writes into the ones it took."""
+        p = self.chunks[i][0]
+        tail = [(p + q, text, pause) for q, text, pause in speak.split_chunks(self.paragraphs[p:])]
+        self.chunks = self.chunks[:i] + tail
+        self.audio = self.audio[:i] + [None] * len(tail)
+        self.ready = self.ready[:i] + [threading.Event() for _ in tail]
 
 
 class Player:
@@ -312,8 +324,14 @@ class Player:
             if audio is not None:
                 self._play_buffer(reply, audio)
             if reply.skip_paragraph:
-                reply.skip_paragraph = False
-                i = speak.next_paragraph(reply.chunks, i)
+                with self.cond:
+                    reply.skip_paragraph = False
+                    i = speak.next_paragraph(reply.chunks, i)
+                    # Chunks are made in order, so one not ready and not being made is the
+                    # producer's next: start it short (it may still be finishing a skipped one)
+                    if (i < len(reply.chunks) and not reply.ready[i].is_set()
+                            and (reply.making is None or reply.making < i)):
+                        reply.restart_at(i)
             else:
                 i += 1
 
@@ -358,21 +376,27 @@ class Player:
                     i = max(i, reply.index)  # skipped chunks are never synthesized
                     if reply.cancelled or i >= len(reply.chunks):
                         return
+                    # this chunk's text and slots, kept even if a skip splits the rest again meanwhile
+                    _, text, pause = reply.chunks[i]
+                    audio, ready = reply.audio, reply.ready
+                    reply.making = i
                 speed = synth.state["speed"] = speak.load_state()["speed"]  # changes apply from the next chunk
-                _, text, pause = reply.chunks[i]
                 try:
                     out = synth.synth(speak.speakable(text), lambda: chunk_path(i), in_memory=True)
                     if isinstance(out, str):
-                        reply.audio[i] = load_audio(out)
+                        audio[i] = load_audio(out)
                         os.remove(out)
                     else:
                         # Kokoro trims the silence off its audio: put back a pause that fits the break
                         silence = np.zeros(int(pause / speed * RATE), dtype=np.float32)
-                        reply.audio[i] = np.concatenate([out, silence])
+                        audio[i] = np.concatenate([out, silence])
                 except Exception as e:
-                    reply.audio[i] = e
-                reply.ready[i].set()
+                    audio[i] = e
+                with self.cond:  # together, or a skip landing on it between the two would split it again
+                    ready[i].set()
+                    reply.making = None
                 i += 1
         finally:
+            reply.making = None
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -310,20 +310,25 @@ class Reader:
         text.tag_configure("done", foreground=DIM_FG)
         text.tag_configure("current", background=CURRENT_BG, foreground="#ffffff")
 
-        # Character span of each chunk in the displayed text, where its lines (paragraphs) are a blank line apart
         shown = "\n\n".join(reply.paragraphs)
-        self.spans, cursor = [], 0
-        for _, chunk, _ in reply.chunks:
-            chunk = chunk.replace("\n", "\n\n")
-            at = shown.find(chunk, cursor)
-            self.spans.append((at, at + len(chunk)) if at >= 0 else None)
-            cursor = at + len(chunk) if at >= 0 else cursor
+        self._find_spans()
         text.insert("1.0", shown)
         text.configure(state="disabled")
         self.shown = None
         win.lift()
         win.focus_force()
         self._tick()
+
+    def _find_spans(self):
+        """Character span of each chunk in the displayed text, where its lines (paragraphs) are a
+        blank line apart. Found again when a skip splits the rest of the reply anew."""
+        shown = "\n\n".join(self.reply.paragraphs)
+        self.chunks, self.spans, cursor = self.reply.chunks, [], 0
+        for _, chunk, _ in self.chunks:
+            chunk = chunk.replace("\n", "\n\n")
+            at = shown.find(chunk, cursor)
+            self.spans.append((at, at + len(chunk)) if at >= 0 else None)
+            cursor = at + len(chunk) if at >= 0 else cursor
 
     def _tick(self):
         if not self.win.winfo_exists():
@@ -336,6 +341,9 @@ class Reader:
         title = "Speak: reading clipboard" if player.current is reply else "Speak: clipboard, waiting its turn"
         if self.win.title() != title:
             self.win.title(title)
+        if reply.chunks is not self.chunks:  # a skip split the rest of the reply anew
+            self._find_spans()
+            self.shown = None
         if player.current is reply and reply.index != self.shown:
             self._mark(reply.index)
         self.ui.root.after(100, self._tick)
